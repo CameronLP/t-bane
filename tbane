@@ -80,6 +80,22 @@ PERSIST=0
 DRY_RUN=0
 STOP=0
 STATUS=0
+SHOW_COMMAND=0
+SAVE_ONLY=0
+# Named profiles (profiles/NAME.conf): --save-profile / --delete-profile /
+# --list-profiles. --routes and --excludes fill the profile when saving
+# one, and the remembered global lists otherwise.
+PROFILES_DIR=$CONFIG_DIR/profiles
+BUILTIN_PROFILES="full web ssh llm vscode custom"
+SAVE_PROFILE=
+DELETE_PROFILE=
+LIST_PROFILES=0
+ROUTES_ARG=
+ROUTES_SET=0
+EXCLUDES_ARG=
+EXCLUDES_SET=0
+NTNU_DNS_ARG=
+DESCRIPTION_ARG=
 SSHUTTLE_ARGS=()
 
 die() {
@@ -101,10 +117,25 @@ Profiles (what goes through the tunnel; remembered):
   --profile llm            only the IDUN LLM API host ($LLM_HOST)
   --profile vscode         LLM API + your login host (AI extensions, Remote-SSH)
   --profile custom         only the routes from --route / ROUTES
+  --profile NAME           one of your own profiles (see below)
+
+Your own profiles (stored in ~/.config/tbane/profiles/NAME.conf):
+  --list-profiles          list all profiles: name, kind, description
+  --save-profile NAME      create or replace profile NAME from --routes,
+                           --excludes, --ntnu-dns and --description, then exit
+                           (with --show-command: preview it, save nothing)
+  --delete-profile NAME    delete profile NAME
+  --ntnu-dns / --no-ntnu-dns   send DNS through NTNU (default: no)
+  --description TEXT       one line shown in lists
+  Routes may be addresses, networks or host names; names are resolved
+  each time you connect.
 
 Routes:
   --route CIDR             add a route (repeatable, remembered)
   --exclude CIDR          exclude a subnet (repeatable, remembered)
+  --routes LIST            replace the remembered routes (comma-separated;
+                           empty clears them)
+  --excludes LIST          replace the remembered excludes (same format)
 
 Role (remembered):
   --ansatt                 use login.ansatt.ntnu.no (default)
@@ -120,6 +151,9 @@ Password:
                            (for front-ends; the file is never stored)
 
 Other:
+  --show-command           print the sshuttle command for these settings;
+                           saves nothing, needs no password
+  --save                   remember the given settings and exit
   --status                show whether the tunnel is up (exit 0 = up, 2 = connecting)
   --stop                 stop a running tunnel
   --dry-run                print the sshuttle command and exit
@@ -202,6 +236,65 @@ prompt_user() {
     LOGIN_USER=$name
     USER_KNOWN=1
     PERSIST=1
+}
+
+is_builtin() {
+    [[ " $BUILTIN_PROFILES " == *" ${1:-} "* && -n ${1:-} ]]
+}
+
+valid_profile_name() {
+    [[ ${1:-} =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]
+}
+
+valid_host() {
+    [[ ${1:-} =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*$ ]]
+}
+
+# split_list "a,b" -> LIST array (empty input -> empty array)
+split_list() {
+    LIST=()
+    if [[ -n ${1:-} ]]; then
+        local IFS=,
+        read -r -a LIST <<<"$1"
+    fi
+}
+
+# Read profiles/NAME.conf into P_ROUTES, P_EXCLUDES, P_DNS, P_DESCRIPTION.
+load_profile() {
+    local file=$PROFILES_DIR/$1.conf key val
+    P_ROUTES=() P_EXCLUDES=() P_DNS=0 P_DESCRIPTION=
+    [[ -r $file ]] || return 1
+    while IFS='=' read -r key val; do
+        case $key in
+            ROUTES) split_list "$val"; P_ROUTES=(${LIST[@]+"${LIST[@]}"}) ;;
+            EXCLUDE) split_list "$val"; P_EXCLUDES=(${LIST[@]+"${LIST[@]}"}) ;;
+            DNS) [[ $val == 1 ]] && P_DNS=1 ;;
+            DESCRIPTION) P_DESCRIPTION=$val ;;
+        esac
+    done <"$file"
+    return 0
+}
+
+# Address, network or host name -> CIDR (names resolved now, to a /32).
+to_cidr() {
+    local ip
+    if valid_cidr "$1"; then
+        printf '%s' "$1"
+    else
+        ip=$(resolve4 "$1") || return 1
+        printf '%s/32' "$ip"
+    fi
+}
+
+builtin_description() {
+    case $1 in
+        full) echo "All NTNU addresses (129.241.0.0/16, 10.0.0.0/8) and NTNU DNS" ;;
+        web) echo "NTNU 129.241.0.0/16 and NTNU DNS: intranet and web apps" ;;
+        ssh) echo "NTNU 129.241.0.0/16 without NTNU DNS: SSH and SFTP" ;;
+        llm) echo "Only the IDUN LLM API host: the smallest tunnel" ;;
+        vscode) echo "LLM API and your login host: AI extensions and Remote-SSH" ;;
+        custom) echo "Only the routes from --route (older single custom profile)" ;;
+    esac
 }
 
 valid_cidr() {
@@ -342,10 +435,10 @@ while (($#)); do
             shift
             ;;
         --profile)
-            case ${2:-} in
-                full | web | ssh | llm | vscode | custom) PROFILE=$2 ;;
-                *) die "unknown profile '${2:-}' (full, web, ssh, llm, vscode, custom)" ;;
-            esac
+            is_builtin "${2:-}" ||
+                { valid_profile_name "${2:-}" && [[ -e $PROFILES_DIR/${2:-}.conf ]]; } ||
+                die "unknown profile '${2:-}' ($BUILTIN_PROFILES, or one of yours)"
+            PROFILE=$2
             PERSIST=1
             shift 2
             ;;
@@ -360,6 +453,56 @@ while (($#)); do
             EXCLUDES+=("$2")
             PERSIST=1
             shift 2
+            ;;
+        --routes | --excludes)
+            # Validated after parsing: a profile allows host names, the
+            # global lists do not.
+            [[ $# -ge 2 ]] || die "$1 expects a comma-separated list (may be empty)"
+            if [[ $1 == --routes ]]; then
+                ROUTES_ARG=$2
+                ROUTES_SET=1
+            else
+                EXCLUDES_ARG=$2
+                EXCLUDES_SET=1
+            fi
+            shift 2
+            ;;
+        --save-profile | --delete-profile)
+            valid_profile_name "${2:-}" ||
+                die "$1 expects a name: lowercase letters, digits, - or _ (max 32)"
+            is_builtin "$2" && die "'$2' is a built-in profile; pick another name"
+            if [[ $1 == --save-profile ]]; then
+                SAVE_PROFILE=$2
+            else
+                DELETE_PROFILE=$2
+            fi
+            shift 2
+            ;;
+        --list-profiles)
+            LIST_PROFILES=1
+            shift
+            ;;
+        --ntnu-dns)
+            NTNU_DNS_ARG=1
+            shift
+            ;;
+        --no-ntnu-dns)
+            NTNU_DNS_ARG=0
+            shift
+            ;;
+        --description)
+            [[ $# -ge 2 ]] || die "--description expects a text"
+            DESCRIPTION_ARG=${2//$'\n'/ }
+            shift 2
+            ;;
+        --show-command)
+            SHOW_COMMAND=1
+            shift
+            ;;
+        --save)
+            SAVE_ONLY=1
+            PERSIST=1
+            shift
             ;;
         --ansatt | --stud)
             ROLE=${1#--}
@@ -439,14 +582,100 @@ EOF
     esac
 done
 
-if ((!USER_KNOWN && !STOP && !STATUS && !DRY_RUN)) &&
+# --- profile management -----------------------------------------------------
+if ((LIST_PROFILES)); then
+    for name in $BUILTIN_PROFILES; do
+        # The old single custom profile only shows once it has routes.
+        [[ $name == custom && ${#EXTRA_ROUTES[@]} -eq 0 ]] && continue
+        printf '%s\tbuiltin\t%s\n' "$name" "$(builtin_description "$name")"
+    done
+    for file in "$PROFILES_DIR"/*.conf; do
+        [[ -e $file ]] || continue
+        name=$(basename "$file" .conf)
+        valid_profile_name "$name" || continue
+        load_profile "$name"
+        printf '%s\tuser\t%s\n' "$name" "$P_DESCRIPTION"
+    done
+    exit 0
+fi
+
+if [[ -n $DELETE_PROFILE ]]; then
+    [[ -e $PROFILES_DIR/$DELETE_PROFILE.conf ]] ||
+        die "no profile named '$DELETE_PROFILE'"
+    rm -f "$PROFILES_DIR/$DELETE_PROFILE.conf"
+    # Do not leave the remembered profile pointing at nothing.
+    if [[ $PROFILE == "$DELETE_PROFILE" ]]; then
+        PROFILE=full
+        save_config
+    fi
+    echo "tbane: profile '$DELETE_PROFILE' deleted" >&2
+    exit 0
+fi
+
+if [[ -n $SAVE_PROFILE ]]; then
+    split_list "$ROUTES_ARG"
+    ((${#LIST[@]})) || die "profile '$SAVE_PROFILE' needs at least one route (--routes)"
+    for item in "${LIST[@]}"; do
+        valid_cidr "$item" || valid_host "$item" ||
+            die "--routes: '$item' is not an address, network or host name"
+    done
+    P_ROUTES=("${LIST[@]}")
+    split_list "$EXCLUDES_ARG"
+    for item in ${LIST[@]+"${LIST[@]}"}; do
+        valid_cidr "$item" || valid_host "$item" ||
+            die "--excludes: '$item' is not an address, network or host name"
+    done
+    P_EXCLUDES=(${LIST[@]+"${LIST[@]}"})
+    P_DNS=${NTNU_DNS_ARG:-0}
+    P_DESCRIPTION=$DESCRIPTION_ARG
+    if ((SHOW_COMMAND)); then
+        # Preview the draft as if it were saved and selected.
+        PROFILE=$SAVE_PROFILE
+        DRAFT_PROFILE=1
+    else
+        mkdir -p "$PROFILES_DIR"
+        chmod 700 "$CONFIG_DIR" "$PROFILES_DIR"
+        {
+            printf 'ROUTES=%s\n' "$(IFS=,; echo "${P_ROUTES[*]}")"
+            printf 'EXCLUDE=%s\n' "$(IFS=,; echo "${P_EXCLUDES[*]:-}")"
+            printf 'DNS=%s\nDESCRIPTION=%s\n' "$P_DNS" "$P_DESCRIPTION"
+        } >"$PROFILES_DIR/$SAVE_PROFILE.conf"
+        chmod 600 "$PROFILES_DIR/$SAVE_PROFILE.conf"
+        echo "tbane: profile '$SAVE_PROFILE' saved" >&2
+        exit 0
+    fi
+else
+    # Global remembered lists: addresses and networks only.
+    if ((ROUTES_SET)); then
+        split_list "$ROUTES_ARG"
+        for item in ${LIST[@]+"${LIST[@]}"}; do
+            valid_cidr "$item" || die "--routes expects IP/CIDR values, not '$item'"
+        done
+        EXTRA_ROUTES=(${LIST[@]+"${LIST[@]}"})
+        PERSIST=1
+    fi
+    if ((EXCLUDES_SET)); then
+        split_list "$EXCLUDES_ARG"
+        for item in ${LIST[@]+"${LIST[@]}"}; do
+            valid_cidr "$item" || die "--excludes expects IP/CIDR values, not '$item'"
+        done
+        EXCLUDES=(${LIST[@]+"${LIST[@]}"})
+        PERSIST=1
+    fi
+fi
+
+if ((!USER_KNOWN && !STOP && !STATUS && !DRY_RUN && !SHOW_COMMAND)) &&
     [[ -z $LOGIN_OVERRIDE && -t 0 ]]; then
     prompt_user
 fi
 
-# A --stop/--status run must not persist incidental flag changes
-# (--stop --stud etc.).
-((PERSIST && !STOP && !STATUS)) && save_config
+# A --stop/--status/--show-command run must not persist incidental flag
+# changes (--stop --stud etc.); front-ends preview settings this way.
+((PERSIST && !STOP && !STATUS && !SHOW_COMMAND)) && save_config
+if ((SAVE_ONLY)); then
+    echo "tbane: settings saved to $CONFIG_FILE" >&2
+    exit 0
+fi
 
 case $ROLE in
     ansatt) HOST=login.ansatt.ntnu.no ;;
@@ -541,7 +770,24 @@ case $PROFILE in
     custom)
         ROUTES=()
         ;;
-    *) die "unknown profile '$PROFILE'" ;;
+    *)
+        if ((!${DRAFT_PROFILE:-0})); then
+            load_profile "$PROFILE" ||
+                die "unknown profile '$PROFILE' (see tbane --list-profiles)"
+        fi
+        ROUTES=()
+        for item in "${P_ROUTES[@]}"; do
+            cidr=$(to_cidr "$item") ||
+                die "could not resolve $item — check your connection or the profile"
+            [[ " ${ROUTES[*]:-} " == *" $cidr "* ]] || ROUTES+=("$cidr")
+        done
+        for item in ${P_EXCLUDES[@]+"${P_EXCLUDES[@]}"}; do
+            cidr=$(to_cidr "$item") ||
+                die "could not resolve $item — check your connection or the profile"
+            EXCLUDES+=("$cidr")
+        done
+        USE_DNS=$P_DNS
+        ;;
 esac
 
 # Extra routes from config/flags, without duplicates. Bash 3.2 (macOS)
@@ -555,6 +801,7 @@ for route in ${EXTRA_ROUTES[@]+"${EXTRA_ROUTES[@]}"}; do
 done
 
 if ((${#ROUTES[@]} == 0)); then
+    ((SHOW_COMMAND)) && die "profile 'custom' has no routes yet; add some first"
     die "profile 'custom' needs at least one route (--route CIDR or ROUTES in $CONFIG_FILE)"
 fi
 
@@ -592,7 +839,10 @@ else
     SSHUTTLE=$(command -v sshuttle || true)
 fi
 
-if [[ -z $SSHUTTLE || ! -x $SSHUTTLE ]]; then
+if ((SHOW_COMMAND)) && [[ -z $SSHUTTLE ]]; then
+    SSHUTTLE=sshuttle    # preview only; connecting still needs it installed
+fi
+if [[ $SSHUTTLE != sshuttle ]] && [[ -z $SSHUTTLE || ! -x $SSHUTTLE ]]; then
     cat >&2 <<'EOF'
 error: sshuttle not found.
 
@@ -645,6 +895,29 @@ unset PW
 # later on the sshuttle command line and wins.
 SSH_CMD="ssh -o ConnectTimeout=10"
 SSH_CMD+=" -o ServerAliveInterval=30 -o ServerAliveCountMax=3"
+
+# --- show the command ------------------------------------------------------
+# Readable shell quoting (printf %q escapes every space in the ssh command).
+shell_word() {
+    if [[ $1 =~ ^[A-Za-z0-9@%+=:,./_-]+$ ]]; then
+        printf '%s' "$1"
+    else
+        printf "'%s'" "${1//\'/\'\\\'\'}"
+    fi
+}
+
+if ((SHOW_COMMAND)); then
+    words=(sudo "$SSHUTTLE" -e "$SSH_CMD" -r "$LOGIN" "${SSHUTTLE_OPTS[@]}")
+    words+=(${SSHUTTLE_ARGS[@]+"${SSHUTTLE_ARGS[@]}"})
+    sep=
+    for word in "${words[@]}"; do
+        printf '%s' "$sep"
+        shell_word "$word"
+        sep=' '
+    done
+    echo
+    exit 0
+fi
 
 # --- root launcher ---------------------------------------------------------
 # sudo resets the environment, so bake the settings into a small launcher

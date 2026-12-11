@@ -104,9 +104,66 @@ tbane --exclude 10.0.0.0/24          # keep my local 10.x devices out (remembere
   want *only* your routes.
 - `--exclude` passes sshuttle's `-x`; the wrapper warns if it detects a local
   `10.x` network while routing `10.0.0.0/8`.
+- `--routes LIST` and `--excludes LIST` **replace** the remembered lists
+  (comma-separated; `--routes ""` clears them).
 - Config keys for power users: `PROFILE`, `ROUTES` (comma-separated),
   `EXCLUDE` in `~/.config/tbane/config`; env overrides `TBANE_PROFILE` and
   `TBANE_LLM_HOST` (default `llm.hpc.ntnu.no`).
+
+### See the sshuttle command
+
+```bash
+tbane --show-command --profile web
+# sudo ~/.local/bin/sshuttle -e 'ssh -o ConnectTimeout=10 …' \
+#      -r you@login.ansatt.ntnu.no --dns --to-ns 129.241.0.200 129.241.0.0/16
+```
+
+`--show-command` prints the exact command for the given settings and saves
+nothing. The GUI shows the same line under the form and updates it as you
+change profile, role or username.
+
+### Make your own profiles
+
+Besides the built-in profiles you can keep any number of your own, each
+with a name, the destinations it sends through NTNU, the ones it keeps out,
+and whether it uses NTNU DNS.
+
+**In the app:** click **+** above the profile list. The profile builder
+asks for:
+
+1. **Name** and an optional description (shown in the list).
+2. **Through NTNU:** the destinations that use the tunnel: addresses
+   (`10.24.1.5`), networks (`129.241.208.0/24`) or host names
+   (`idun-login1.hpc.ntnu.no`). **Common** adds NTNU-wide ranges, the IDUN
+   LLM API and the login hosts in one click.
+3. **Kept out:** destinations that always use your normal connection, e.g.
+   your home network if it overlaps a range above.
+4. **Use NTNU DNS:** turn on if you need names that only exist on campus.
+
+The sshuttle command at the bottom updates as you type. Your profiles get
+edit and delete buttons in the list; pick one with its radio button and
+click Connect.
+
+**In a terminal:**
+
+```bash
+tbane --save-profile lab --routes 10.24.1.5,129.241.208.0/24,idun-login1.hpc.ntnu.no \
+      --excludes 10.0.0.0/24 --description "Lab server and IDUN"   # add --ntnu-dns if needed
+tbane --list-profiles                 # name, kind, description
+tbane --show-command --profile lab    # check the command
+tbane --profile lab                   # connect (and remember the choice)
+tbane --delete-profile lab
+```
+
+`--show-command --save-profile NAME …` previews a profile without saving it.
+Each profile is a small file in `~/.config/tbane/profiles/NAME.conf`.
+Host names are looked up every time you connect, so an address change on
+NTNU's side does not break the profile.
+
+The older single `custom` profile still works (it uses the remembered
+`--route` list) and only shows in the list once it has routes. Remembered
+`--route` and `--exclude` values are added to **every** profile; clear them
+with `tbane --save --routes "" --excludes ""`.
 
 ### Per-*program* routing
 
@@ -174,9 +231,16 @@ started by root via `sudo` and cannot read your keyring. `--stop` and
 
 | Option | Effect |
 | --- | --- |
-| `--profile full\|web\|ssh\|llm\|custom` | select what gets routed (persisted) |
+| `--profile full\|web\|ssh\|llm\|vscode\|custom` | select what gets routed (persisted) |
 | `--route CIDR` | add a route, repeatable (persisted) |
 | `--exclude CIDR` | exclude a subnet (`-x`), repeatable (persisted) |
+| `--profile NAME` | one of your own profiles |
+| `--save-profile NAME` | create or replace your profile NAME from `--routes`, `--excludes`, `--ntnu-dns`, `--description`, then exit |
+| `--delete-profile NAME` / `--list-profiles` | manage your profiles |
+| `--routes LIST` / `--excludes LIST` | with `--save-profile`: the profile's lists; otherwise replace the remembered routes / excludes (empty clears) |
+| `--show-command` | print the sshuttle command for these settings; saves nothing |
+| `--save` | remember the given settings and exit |
+| `--status` | show whether the tunnel is up (exit 0 up, 2 connecting, 1 down) |
 | `--ansatt` / `--stud` | select login host (persisted) |
 | `--role ansatt\|stud` | same, explicit form |
 | `--user NAME` | NTNU username (persisted) |
@@ -194,6 +258,7 @@ started by root via `sudo` and cannot read your keyring. `--stop` and
 | Path | Purpose |
 | --- | --- |
 | `~/.config/tbane/config` | persisted `ROLE`, `USER_NAME`, `PROFILE`, `ROUTES`, `EXCLUDE` |
+| `~/.config/tbane/profiles/NAME.conf` | your own profiles: `ROUTES`, `EXCLUDE`, `DNS`, `DESCRIPTION` |
 | `~/.config/tbane/password` | plaintext fallback only (mode 600), unused while disabled |
 | `~/.config/tbane/askpass` | generated ssh askpass helper (only when enabled) |
 | `~/.config/tbane/run` | generated root launcher (paths only, no secret) |

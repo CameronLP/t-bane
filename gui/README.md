@@ -2,19 +2,22 @@
 
 `gui/tbane-gtk` is a small [GTK4/libadwaita](https://gnome.pages.gitlab.org/libadwaita/)
 app that drives the `tbane` CLI. It exists because the CLI is the single
-source of truth: the GUI only starts/stops the tunnel, picks profile and
-role, prompts for the password, and shows status.
+source of truth: the GUI only starts/stops the tunnel, picks and manages
+profiles, picks the role, prompts for the password, and shows status.
 
 ```
-┌─────────────────────────────┐
-│ T-bane                    │
-│                             │
-│      (status page)          │
-│                             │
-│ Profile [ vscode      ▼ ]   │
-│ Role    [ ansatt      ▼ ]   │
-│ [ Connect ]  [ Disconnect ] │
-└─────────────────────────────┘
+┌─────────────────────────────────┐
+│ T-bane                        ≡ │
+│         (status page)           │
+│ Profile                       + │
+│ (•) full    all of NTNU + DNS   │
+│ ( ) llm     IDUN LLM API only   │
+│ ( ) lab     your own      ✎  🗑 │
+│ sshuttle command              ⧉ │
+│   sudo sshuttle -e … -r …       │
+│ Account: Login [ansatt], user   │
+│   [ Connect ]  [ Disconnect ]   │
+└─────────────────────────────────┘
 ```
 
 ## Requirements
@@ -69,7 +72,17 @@ sed "s|^Exec=.*|Exec=$PWD/gui/tbane-gtk|" \
      this run only — nothing is stored, unlike the disabled keyring saving.
    - `--daemon` backgrounds sshuttle; the app returns immediately.
 3. **Status** is polled every two seconds (`tbane --status`).
-4. **Disconnect** runs `pkexec tbane --stop`.
+   The **sshuttle command** under the form comes from
+   `tbane --show-command` with the selected profile, role and username,
+   so it is exactly what the CLI would run (the app adds `--daemon`).
+   It saves nothing and needs no password.
+4. The **profile list** comes from `tbane --list-profiles`. **+** opens
+   the profile builder; your own profiles have edit and delete buttons.
+   The builder previews with `tbane --show-command --save-profile NAME …`
+   and saves with `tbane --save-profile NAME --routes … --excludes …`
+   (as you, no pkexec). The app reads profile files to fill the builder
+   but never writes them itself.
+5. **Disconnect** runs `pkexec tbane --stop`.
 
 ## polkit policy (optional, recommended)
 

@@ -44,4 +44,11 @@ with tempfile.TemporaryDirectory() as tmp:
     gtk.remove_stale_secrets()
     assert not os.path.exists(stale)
 
+for good in ("129.241.208.0/24", "10.24.1.5", "idun-login1.hpc.ntnu.no"):
+    assert gtk.check_target(good) is None, good
+assert "did you mean 10.1.0.0/16" in gtk.check_target("10.1.2.3/16")
+assert "IPv6" in gtk.check_target("2001:700::/32")
+assert gtk.check_target("300.1.1.1") is not None
+assert gtk.check_target("a b") is not None
+
 print("GUI auth tests passed")

@@ -17,7 +17,9 @@ Requirements: GTK4, libadwaita, PyGObject, pkexec (polkit).
 See gui/README.md for details and the security notes.
 """
 import glob
+import ipaddress
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,13 +30,23 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 APP_ID = "io.github.cameronlp.tbane"
 APP_NAME = "T-bane"
 ICON_CONNECTED = f"{APP_ID}-symbolic"
 ICON_DISCONNECTED = f"{APP_ID}-disconnected-symbolic"
-PROFILES = ["full", "web", "ssh", "llm", "vscode", "custom"]
+BUILTIN_PROFILES = ["full", "web", "ssh", "llm", "vscode", "custom"]
+PROFILE_NAME_RE = r"^[a-z0-9][a-z0-9_-]{0,31}$"
+# Quick picks in the profile builder: (label, route).
+ROUTE_PRESETS = [
+    ("All of NTNU", "129.241.0.0/16"),
+    ("NTNU internal 10.x", "10.0.0.0/8"),
+    ("IDUN LLM API", "llm.hpc.ntnu.no"),
+    ("IDUN login node", "idun-login1.hpc.ntnu.no"),
+    ("Employee login host", "login.ansatt.ntnu.no"),
+    ("Student login host", "login.stud.ntnu.no"),
+]
 ROLES = ["ansatt", "stud"]
 
 # Round light/dark/follow-system swatches in the primary menu — the same
@@ -181,11 +193,74 @@ def tunnel_running():
     return bool(out.stdout.strip())
 
 
+def config_dir():
+    return os.path.join(
+        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+        "tbane",
+    )
+
+
+def read_profile(name):
+    """Read profiles/NAME.conf (written by the CLI) for the builder."""
+    data = {"ROUTES": [], "EXCLUDE": [], "DNS": False, "DESCRIPTION": ""}
+    path = os.path.join(config_dir(), "profiles", f"{name}.conf")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                key, _, value = line.rstrip("\n").partition("=")
+                if key in ("ROUTES", "EXCLUDE"):
+                    data[key] = [v for v in value.split(",") if v]
+                elif key == "DNS":
+                    data["DNS"] = value == "1"
+                elif key == "DESCRIPTION":
+                    data["DESCRIPTION"] = value
+    except OSError:
+        pass
+    return data
+
+
+HOST_RE = re.compile(
+    r"^[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*$"
+)
+
+
+def check_target(text):
+    """None if text is an IPv4 address, network or host name; else why not.
+
+    Mirrors the CLI's checks; the CLI resolves names when connecting.
+    """
+    try:
+        net = ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        net = None
+    if net is not None:
+        if net.version != 4:
+            return "IPv6 is not supported (the tunnel carries IPv4)"
+        if "/" in text and str(net) != text:
+            return f"host bits are set; did you mean {net}?"
+        return None
+    if re.match(r"^[0-9./]+$", text):
+        return "not a valid address or network"
+    if HOST_RE.match(text):
+        return None
+    return "not an address, network or host name"
+
+
+def set_command_text(label, ok, text):
+    """Show a command, or an error from the CLI in the error colour."""
+    label.set_text(text)
+    if ok:
+        label.remove_css_class("error")
+    else:
+        label.add_css_class("error")
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title=APP_NAME)
         # Width fixed, height follows the content.
-        self.set_default_size(520, -1)
+        self.set_default_size(520, 900)
 
         self.cli = find_cli()
         self.pw_path = os.path.join(
@@ -227,27 +302,31 @@ class Window(Adw.ApplicationWindow):
         status_box.append(self.status_title)
         status_box.append(self.status_desc)
 
-        # --- inputs --------------------------------------------------------
-        profile_list = Gtk.StringList()
-        for item in PROFILES:
-            profile_list.append(item)
-        self.profile_drop = Gtk.DropDown(model=profile_list)
-        saved_profile = config_value("PROFILE", "full")
-        self.profile_drop.set_selected(
-            PROFILES.index(saved_profile) if saved_profile in PROFILES else 0
-        )
+        # --- profile list ---------------------------------------------------
+        # Built-in profiles and your own, one radio row each. Your own rows
+        # have edit and delete buttons; + opens the profile builder.
+        self.selected_profile = config_value("PROFILE", "full")
+        self.profile_group = Adw.PreferencesGroup(title="Profile")
+        add_btn = Gtk.Button(icon_name="list-add-symbolic",
+                             valign=Gtk.Align.CENTER)
+        add_btn.add_css_class("flat")
+        add_btn.set_tooltip_text("New profile")
+        add_btn.connect("clicked", lambda *_: self.show_profile_builder())
+        self.profile_group.set_header_suffix(add_btn)
+        self.profile_rows = []
 
-        role_list = Gtk.StringList()
-        for item in ROLES:
-            role_list.append(item)
-        self.role_drop = Gtk.DropDown(model=role_list)
+        # --- login -----------------------------------------------------------
+        self.role_drop = Adw.ComboRow(title="Login",
+                                      model=Gtk.StringList.new(ROLES))
         saved_role = config_value("ROLE", "ansatt")
         self.role_drop.set_selected(ROLES.index(saved_role) if saved_role in ROLES else 0)
-
-        self.user_entry = Gtk.Entry(hexpand=True)
+        self.role_drop.set_subtitle("ansatt: employees · stud: students")
+        self.user_entry = Adw.EntryRow(title="NTNU username")
         self.user_entry.set_text(config_value("USER_NAME", ""))
-        self.user_entry.set_placeholder_text("NTNU username")
-        self.user_entry.connect("activate", self.on_connect)
+        self.user_entry.connect("entry-activated", self.on_connect)
+        login_group = Adw.PreferencesGroup(title="Account")
+        login_group.add(self.role_drop)
+        login_group.add(self.user_entry)
 
         self.connect_btn = Gtk.Button(label="Connect")
         self.connect_btn.add_css_class("suggested-action")
@@ -260,20 +339,56 @@ class Window(Adw.ApplicationWindow):
         self.spinner = Gtk.Spinner(visible=False)
         self.spinner.set_size_request(16, 16)
 
-        grid = Gtk.Grid(column_spacing=12, row_spacing=12, margin_top=12,
-                        margin_bottom=12, margin_start=18, margin_end=18)
-        grid.attach(Gtk.Label(label="Profile", halign=Gtk.Align.END), 0, 0, 1, 1)
-        grid.attach(self.profile_drop, 1, 0, 1, 1)
-        grid.attach(Gtk.Label(label="Role", halign=Gtk.Align.END), 0, 1, 1, 1)
-        grid.attach(self.role_drop, 1, 1, 1, 1)
-        grid.attach(Gtk.Label(label="Username", halign=Gtk.Align.END), 0, 2, 1, 1)
-        grid.attach(self.user_entry, 1, 2, 1, 1)
-
         buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER,
-                          margin_top=6, margin_bottom=24)
+                          margin_top=6, margin_bottom=6)
         buttons.append(self.spinner)
         buttons.append(self.connect_btn)
         buttons.append(self.disconnect_btn)
+
+        # --- command preview -------------------------------------------------
+        # The exact sshuttle command for the selected profile, from
+        # `tbane --show-command`, so the CLI stays the single source of truth.
+        # max_width_chars caps the natural width: a wrapping label otherwise
+        # asks for its whole text on one line and the window grows to fit.
+        self.command_label = Gtk.Label(
+            xalign=0, wrap=True, selectable=True, hexpand=True,
+            max_width_chars=40, wrap_mode=Pango.WrapMode.WORD_CHAR,
+            margin_top=10, margin_bottom=10, margin_start=12, margin_end=6,
+        )
+        self.command_label.add_css_class("monospace")
+        copy_cmd_btn = Gtk.Button(icon_name="edit-copy-symbolic",
+                                  valign=Gtk.Align.CENTER)
+        copy_cmd_btn.add_css_class("flat")
+        copy_cmd_btn.set_tooltip_text("Copy the command")
+        copy_cmd_btn.connect("clicked", self.copy_command)
+        command_inner = Gtk.Box(spacing=6, margin_end=6)
+        command_inner.append(self.command_label)
+        command_inner.append(copy_cmd_btn)
+        command_card = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        command_card.add_css_class("boxed-list")
+        command_card.append(command_inner)
+        command_group = Adw.PreferencesGroup(
+            title="sshuttle command",
+            description="What Connect runs (the app adds --daemon). "
+                        "Paste it into a terminal to run it yourself.",
+        )
+        command_group.add(command_card)
+        self._preview_gen = 0
+        self._preview_timer = 0
+        self._command_text = ""
+        self.role_drop.connect("notify::selected", self.schedule_preview)
+        self.user_entry.connect("changed", self.schedule_preview)
+
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                       margin_start=18, margin_end=18, margin_bottom=18)
+        page.append(self.profile_group)
+        page.append(command_group)
+        page.append(login_group)
+        clamp = Adw.Clamp(child=page, maximum_size=560)
+        self.form_scroller = Gtk.ScrolledWindow(
+            child=clamp, vexpand=True, propagate_natural_height=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
 
         # --- menu ------------------------------------------------------------
         about_action = Gio.SimpleAction.new("about", None)
@@ -325,13 +440,15 @@ class Window(Adw.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.append(header)
         box.append(status_box)
-        box.append(grid)
+        box.append(self.form_scroller)
         box.append(buttons)
+        buttons.set_margin_bottom(18)
         self.set_content(box)
         self.set_default_widget(self.connect_btn)
 
         self.refresh_status()
         GLib.timeout_add_seconds(2, self.refresh_status)
+        self.reload_profiles()
 
     # --- helpers ------------------------------------------------------------
     def tunnel_state(self):
@@ -460,6 +577,381 @@ class Window(Adw.ApplicationWindow):
             detail or "tbane: tunnel DOWN (no further details)"
         )
         self.notify("Status copied", "The tunnel status line is on the clipboard.")
+
+    # --- profile list --------------------------------------------------------
+    def list_profiles(self):
+        """[(name, kind, description)] from `tbane --list-profiles`."""
+        if not self.cli:
+            return [(name, "builtin", "") for name in BUILTIN_PROFILES[:-1]]
+        try:
+            proc = subprocess.run(
+                [self.cli, "--list-profiles"],
+                capture_output=True, text=True, check=False, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        profiles = []
+        for line in proc.stdout.splitlines():
+            name, _, rest = line.partition("\t")
+            kind, _, desc = rest.partition("\t")
+            if name:
+                profiles.append((name, kind, desc))
+        return profiles
+
+    def reload_profiles(self, select=None):
+        """Rebuild the profile rows; select a profile by name if given."""
+        if select:
+            self.selected_profile = select
+        for row in self.profile_rows:
+            self.profile_group.remove(row)
+        self.profile_rows = []
+        profiles = self.list_profiles()
+        self.user_profiles = [p[0] for p in profiles if p[1] == "user"]
+        names = [p[0] for p in profiles]
+        if self.selected_profile not in names:
+            self.selected_profile = "full"
+
+        group_btn = None
+        for name, kind, desc in profiles:
+            radio = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+            if group_btn is None:
+                group_btn = radio
+            else:
+                radio.set_group(group_btn)
+            radio.set_active(name == self.selected_profile)
+            radio.connect("toggled", self.on_profile_toggled, name)
+            row = Adw.ActionRow(title=GLib.markup_escape_text(name),
+                                subtitle=GLib.markup_escape_text(desc),
+                                activatable_widget=radio)
+            row.add_prefix(radio)
+            if kind == "user":
+                edit = Gtk.Button(icon_name="document-edit-symbolic",
+                                  valign=Gtk.Align.CENTER)
+                edit.add_css_class("flat")
+                edit.set_tooltip_text(f"Edit {name}")
+                edit.connect("clicked",
+                             lambda _b, n=name: self.show_profile_builder(n))
+                delete = Gtk.Button(icon_name="user-trash-symbolic",
+                                    valign=Gtk.Align.CENTER)
+                delete.add_css_class("flat")
+                delete.set_tooltip_text(f"Delete {name}")
+                delete.connect("clicked",
+                               lambda _b, n=name: self.confirm_delete(n))
+                row.add_suffix(edit)
+                row.add_suffix(delete)
+            self.profile_group.add(row)
+            self.profile_rows.append(row)
+        self.update_preview()
+
+    def on_profile_toggled(self, button, name):
+        if button.get_active():
+            self.selected_profile = name
+            self.schedule_preview()
+
+    def confirm_delete(self, name):
+        dlg = Adw.AlertDialog(
+            heading=f"Delete “{name}”?",
+            body="The profile is removed from this computer. A running "
+                 "tunnel is not affected.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def deleted(code, out, err):
+            if code != 0:
+                self.error_dialog(err or f"Could not delete {name}.")
+            self.reload_profiles()
+
+        dlg.connect("response", lambda _d, r: self.run_async(
+            [self.cli, "--delete-profile", name], deleted, timeout=10)
+            if r == "delete" else None)
+        dlg.present(self)
+
+    # --- command preview ------------------------------------------------------
+    def login_args(self):
+        args = ["--role", self.role_drop.get_selected_item().get_string()]
+        user = self.user_entry.get_text().strip()
+        if user:
+            args += ["--user", user]
+        return args
+
+    def show_command(self, args, done):
+        """Run tbane --show-command off the UI thread; done(ok, text)."""
+        if not self.cli:
+            done(False, "tbane script not found")
+            return
+        self.run_async(
+            [self.cli, "--show-command"] + args,
+            lambda code, out, err: done(
+                code == 0,
+                out if code == 0 else (err or f"exit {code}").replace("tbane: ", ""),
+            ),
+            timeout=15,
+        )
+
+    def schedule_preview(self, *_):
+        # Debounce typing; profiles may resolve names, so not on every key.
+        if self._preview_timer:
+            GLib.source_remove(self._preview_timer)
+        self._preview_timer = GLib.timeout_add(300, self.update_preview)
+
+    def update_preview(self):
+        self._preview_timer = 0
+        self._preview_gen += 1
+        gen = self._preview_gen
+
+        def done(ok, text):
+            if gen != self._preview_gen:
+                return  # a newer selection is already being previewed
+            self._command_text = text if ok else ""
+            set_command_text(self.command_label, ok, text)
+
+        self.show_command(["--profile", self.selected_profile]
+                          + self.login_args(), done)
+        return GLib.SOURCE_REMOVE
+
+    def copy_command(self, *_):
+        if self._command_text:
+            self.get_clipboard().set_text(self._command_text)
+
+    # --- profile builder -------------------------------------------------------
+    def show_profile_builder(self, editing=None):
+        """Create a profile, or edit `editing`. Saving goes through the CLI."""
+        data = read_profile(editing) if editing else {
+            "ROUTES": [], "EXCLUDE": [], "DNS": False, "DESCRIPTION": ""}
+
+        dialog = Adw.Dialog(title="Edit Profile" if editing else "New Profile",
+                            content_width=560, content_height=720)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: dialog.close())
+        save = Gtk.Button(label="Save")
+        save.add_css_class("suggested-action")
+        header = Adw.HeaderBar(show_start_title_buttons=False,
+                               show_end_title_buttons=False)
+        header.pack_start(cancel)
+        header.pack_end(save)
+
+        page = Adw.PreferencesPage()
+        toolbar = Adw.ToolbarView(content=page)
+        toolbar.add_top_bar(header)
+        dialog.set_child(toolbar)
+
+        # Name and description.
+        name_row = Adw.EntryRow(title="Name")
+        name_row.set_text(editing or "")
+        desc_row = Adw.EntryRow(title="Description (optional)")
+        desc_row.set_text(data["DESCRIPTION"])
+        about = Adw.PreferencesGroup(
+            description="Lowercase letters, digits, - and _. "
+                        "In a terminal: tbane --profile NAME.")
+        about.add(name_row)
+        about.add(desc_row)
+        page.add(about)
+
+        lists = {}
+
+        def target_list(key, title, description, presets):
+            group = Adw.PreferencesGroup(title=title, description=description)
+            items = []
+            rows = []
+            add_title = "Add address, network or host name"
+            add_row = Adw.EntryRow(title=add_title, show_apply_button=True)
+
+            def render():
+                for row in rows:
+                    group.remove(row)
+                rows.clear()
+                group.remove(add_row)
+                for item in items:
+                    row = Adw.ActionRow(title=GLib.markup_escape_text(item))
+                    row.add_css_class("monospace")
+                    remove = Gtk.Button(icon_name="list-remove-symbolic",
+                                        valign=Gtk.Align.CENTER)
+                    remove.add_css_class("flat")
+                    remove.set_tooltip_text("Remove")
+                    remove.connect("clicked",
+                                   lambda _b, it=item: (items.remove(it), render()))
+                    row.add_suffix(remove)
+                    group.add(row)
+                    rows.append(row)
+                group.add(add_row)
+                changed()
+
+            def add(text):
+                text = text.strip()
+                if not text:
+                    return
+                problem = check_target(text)
+                if problem:
+                    # Say why right where it was typed.
+                    add_row.add_css_class("error")
+                    add_row.set_title(problem)
+                    return
+                if text not in items:
+                    items.append(text)
+                add_row.set_text("")
+                render()
+
+            add_row.connect("apply", lambda r: add(r.get_text()))
+            add_row.connect("entry-activated", lambda r: add(r.get_text()))
+            def clear_error(row):
+                row.remove_css_class("error")
+                row.set_title(add_title)
+
+            add_row.connect("changed", clear_error)
+
+            if presets:
+                menu = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                popover = Gtk.Popover(child=menu)
+                for label, route in presets:
+                    btn = Gtk.Button(child=Gtk.Label(
+                        xalign=0, use_markup=True,
+                        label=f"{GLib.markup_escape_text(label)}  "
+                              f"<span alpha='60%'>{route}</span>"))
+                    btn.add_css_class("flat")
+                    btn.connect("clicked", lambda _b, r=route:
+                                (popover.popdown(), add(r)))
+                    menu.append(btn)
+                quick = Gtk.MenuButton(label="Common", popover=popover,
+                                       valign=Gtk.Align.CENTER)
+                quick.add_css_class("flat")
+                quick.set_tooltip_text("Add a common NTNU destination")
+                group.set_header_suffix(quick)
+
+            items.extend(data[key])
+            group.add(add_row)
+            lists[key] = items
+            page.add(group)
+            render()
+
+        status = Gtk.Label(xalign=0, wrap=True, max_width_chars=40)
+        status.add_css_class("error")
+        preview = Gtk.Label(xalign=0, wrap=True, selectable=True,
+                            max_width_chars=40,
+                            wrap_mode=Pango.WrapMode.WORD_CHAR,
+                            margin_top=10, margin_bottom=10,
+                            margin_start=12, margin_end=12)
+        preview.add_css_class("monospace")
+        state = {"gen": 0, "timer": 0}
+
+        def changed(*_):
+            if state["timer"]:
+                GLib.source_remove(state["timer"])
+            state["timer"] = GLib.timeout_add(400, validate)
+
+        def validate():
+            state["timer"] = 0
+            name = name_row.get_text().strip()
+            name_problem = None
+            if not name:
+                name_problem = "Give the profile a name."
+            elif not re.match(PROFILE_NAME_RE, name):
+                name_problem = ("Name: lowercase letters, digits, - and _ "
+                                "only (max 32).")
+            elif name in BUILTIN_PROFILES:
+                name_problem = f"“{name}” is a built-in profile; pick another name."
+            elif name != editing and name in self.user_profiles:
+                name_problem = f"You already have a profile called “{name}”."
+            problem = name_problem or (
+                None if lists["ROUTES"]
+                else "Add at least one destination to send through NTNU.")
+            status.set_text(problem or "")
+            status.set_visible(bool(problem))
+            if name_problem and name:
+                name_row.add_css_class("error")
+            else:
+                name_row.remove_css_class("error")
+            save.set_sensitive(problem is None)
+
+            state["gen"] += 1
+            gen = state["gen"]
+            if not lists["ROUTES"]:
+                set_command_text(preview, True, "—")
+                return GLib.SOURCE_REMOVE
+
+            def done(ok, text):
+                if gen == state["gen"]:
+                    set_command_text(preview, ok, text)
+
+            # Preview the draft without saving; a placeholder name stands
+            # in until the real one is valid.
+            self.show_command(
+                ["--save-profile", "draft" if name_problem else name]
+                + draft_args() + self.login_args(), done)
+            return GLib.SOURCE_REMOVE
+
+        def draft_args():
+            return ["--routes", ",".join(lists["ROUTES"]),
+                    "--excludes", ",".join(lists["EXCLUDE"]),
+                    "--ntnu-dns" if dns_row.get_active() else "--no-ntnu-dns",
+                    "--description", desc_row.get_text().strip()]
+
+        target_list(
+            "ROUTES", "Through NTNU",
+            "Destinations that use the tunnel. Host names are looked up "
+            "each time you connect.",
+            ROUTE_PRESETS,
+        )
+        target_list(
+            "EXCLUDE", "Kept out",
+            "Destinations that always use your normal connection, e.g. "
+            "your home network if it overlaps a range above.",
+            None,
+        )
+
+        dns_row = Adw.SwitchRow(
+            title="Use NTNU DNS",
+            subtitle="Needed for names that only exist on campus. While "
+                     "connected, your DNS lookups go to NTNU.",
+        )
+        dns_row.set_active(data["DNS"])
+        options = Adw.PreferencesGroup(title="Options")
+        options.add(dns_row)
+        page.add(options)
+
+        preview_card = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        preview_card.add_css_class("boxed-list")
+        preview_card.append(preview)
+        preview_group = Adw.PreferencesGroup(title="sshuttle command")
+        preview_group.add(preview_card)
+        preview_group.add(status)
+        page.add(preview_group)
+
+        for widget, signal in ((name_row, "changed"), (desc_row, "changed"),
+                               (dns_row, "notify::active")):
+            widget.connect(signal, changed)
+
+        def on_save(*_):
+            name = name_row.get_text().strip()
+            save.set_sensitive(False)
+
+            def saved(code, out, err):
+                if code != 0:
+                    status.set_text(err.replace("tbane: ", "") or
+                                    f"Could not save (exit {code}).")
+                    status.set_visible(True)
+                    save.set_sensitive(True)
+                    return
+                if editing and editing != name:
+                    # Renamed: the new file exists, drop the old one.
+                    self.run_async([self.cli, "--delete-profile", editing],
+                                   lambda *_: self.reload_profiles(select=name),
+                                   timeout=10)
+                else:
+                    self.reload_profiles(select=name)
+                dialog.close()
+
+            self.run_async([self.cli, "--save-profile", name] + draft_args(),
+                           saved, timeout=15)
+
+        save.connect("clicked", on_save)
+        validate()
+        dialog.present(self)
+        if not editing:
+            name_row.grab_focus()
 
     # --- appearance -----------------------------------------------------------
     def apply_style(self, scheme):
@@ -627,7 +1119,7 @@ class Window(Adw.ApplicationWindow):
             )
             return
 
-        self.pending_profile = self.profile_drop.get_selected_item().get_string()
+        self.pending_profile = self.selected_profile
         self.pending_role = self.role_drop.get_selected_item().get_string()
         self.pending_user = self.user_entry.get_text().strip()
         if not self.pending_user:

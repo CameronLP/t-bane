@@ -48,7 +48,7 @@ one login, on Linux or macOS, without AnyConnect.
 | 8 | The app does not report a tunnel that drops, and nothing reconnects after sleep or a network change. | M | 0.7 |
 | 9 | Without a pidfile, `--status` and `--stop` match processes by name and login. | S | 0.7 |
 | 10 | The app runs `--status` on the UI thread every two seconds. | S | 0.7 |
-| 11 | A remembered `--route` or `--exclude` can only be removed by editing the config. | S | 0.7 |
+| 11 | ~~A remembered `--route` or `--exclude` can only be removed by editing the config.~~ Fixed: `--routes ""` / `--excludes ""`, or the GUI walkthrough. | S | 0.7 |
 | 12 | sshuttle is installed from an unpinned git branch: an upstream change can break or alter what runs as root. | S | 0.7 |
 | 13 | The script and `~/.config/tbane/run` are user-writable but run as root. | M | 0.9 |
 

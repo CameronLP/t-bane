@@ -6,6 +6,22 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are
 
 ## [Unreleased]
 
+### Added
+
+- `--show-command` prints the exact sshuttle command for the given
+  settings without saving anything; the GUI shows it under the profile
+  list, with a copy button.
+- **Your own named profiles**: `--save-profile NAME`, `--delete-profile`,
+  `--list-profiles`, `--ntnu-dns`, `--description`. Each is a file in
+  `~/.config/tbane/profiles/`; routes may be host names, looked up at
+  every connect.
+- GUI: the profile dropdown is now a list. Your profiles have edit and
+  delete buttons, and **+** opens a profile builder (name, destinations
+  with common NTNU presets, kept-out networks, NTNU DNS switch, live
+  command preview).
+- `--routes LIST` / `--excludes LIST` replace the remembered lists (empty
+  clears them), and `--save` stores settings without connecting.
+
 ### Fixed
 
 - Connecting no longer hangs for two minutes when IPv4 or IPv6 is broken on

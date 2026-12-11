@@ -101,7 +101,7 @@ reset_config() {
 if bash -n "$CLI" 2>/dev/null; then ok "bash syntax"; else bad "bash syntax" "bash -n failed"; fi
 
 help_out=$("$CLI" --help 2>&1)
-for flag in --profile --route --exclude --ansatt --stud --user --stop --dry-run; do
+for flag in --profile --route --routes --exclude --excludes --ansatt --stud --user --stop --dry-run --show-command --save --save-profile --delete-profile --list-profiles; do
     if [[ $help_out == *"$flag"* ]]; then ok "help mentions $flag"; else bad "help mentions $flag" "not in --help output"; fi
 done
 
@@ -161,6 +161,43 @@ out=$(TBANE_PROFILE=ssh runner_for)
 if [[ $out != *"--dns"* ]]; then ok "TBANE_PROFILE env beats config"; else bad "TBANE_PROFILE env beats config" "$out"; fi
 out=$(TBANE_USER=zed runner_for --profile full)
 if [[ $out == *"-r zed@"* ]]; then ok "TBANE_USER env beats config"; else bad "TBANE_USER env beats config" "$out"; fi
+
+# --- show-command, save, route lists ---------------------------------------
+reset_config
+before=$(cat "$XDG_CONFIG_HOME/tbane/config")
+out=$("$CLI" --show-command --profile web --stud --user bob 2>&1)
+if [[ $out == "sudo $SSHUTTLE_BIN -e 'ssh -o ConnectTimeout=10"* && $out == *"-r bob@login.stud.ntnu.no --dns --to-ns 129.241.0.200 129.241.0.0/16" ]]; then ok "show-command prints the sshuttle command"; else bad "show-command prints the sshuttle command" "got: $out"; fi
+if [[ $(cat "$XDG_CONFIG_HOME/tbane/config") == "$before" ]]; then ok "show-command saves nothing"; else bad "show-command saves nothing" "$(cat "$XDG_CONFIG_HOME/tbane/config")"; fi
+expect_error "show-command custom needs routes" "no routes yet" --show-command --profile custom
+"$CLI" --save --profile custom --routes 10.1.0.0/16,129.241.5.5 --excludes 10.1.2.0/24 >/dev/null 2>&1
+cfg=$(cat "$XDG_CONFIG_HOME/tbane/config")
+if [[ $cfg == *"PROFILE=custom"* && $cfg == *"ROUTES=10.1.0.0/16,129.241.5.5"* && $cfg == *"EXCLUDE=10.1.2.0/24"* ]]; then ok "--save with --routes/--excludes persists"; else bad "--save with --routes/--excludes persists" "config: $cfg"; fi
+"$CLI" --save --routes "" --excludes "" >/dev/null 2>&1
+if grep -qx 'ROUTES=' "$XDG_CONFIG_HOME/tbane/config" && grep -qx 'EXCLUDE=' "$XDG_CONFIG_HOME/tbane/config"; then ok "empty --routes/--excludes clear"; else bad "empty --routes/--excludes clear" "$(cat "$XDG_CONFIG_HOME/tbane/config")"; fi
+expect_error "invalid --routes rejected" "--routes expects IP/CIDR" --routes 10.0.0.0/8,nope
+reset_config
+
+# --- named profiles -----------------------------------------------------------
+reset_config
+pdir=$XDG_CONFIG_HOME/tbane/profiles
+"$CLI" --save-profile lab --routes 10.24.1.5,129.241.208.0/24 --excludes 10.0.0.0/24 --ntnu-dns --description "Lab hosts" >/dev/null 2>&1
+if [[ -f $pdir/lab.conf ]] && grep -qx 'ROUTES=10.24.1.5,129.241.208.0/24' "$pdir/lab.conf" && grep -qx 'DNS=1' "$pdir/lab.conf"; then ok "save-profile writes the profile"; else bad "save-profile writes the profile" "$(cat "$pdir/lab.conf" 2>&1)"; fi
+if grep -qx 'PROFILE=full' "$XDG_CONFIG_HOME/tbane/config"; then ok "save-profile leaves the selection alone"; else bad "save-profile leaves the selection alone" "$(cat "$XDG_CONFIG_HOME/tbane/config")"; fi
+out=$("$CLI" --list-profiles 2>&1)
+if [[ $out == *$'lab\tuser\tLab hosts'* && $out == *$'full\tbuiltin'* && $out != *custom* ]]; then ok "list-profiles shows built-in and own"; else bad "list-profiles shows built-in and own" "$out"; fi
+expect_run "own profile routes, dns, excludes" "--dns --to-ns 129.241.0.200 10.24.1.5 129.241.208.0/24 -x 10.0.0.0/24" --profile lab
+expect_absent "own profile skips preset routes" "10.0.0.0/8" --profile lab
+out=$("$CLI" --show-command --save-profile draft --routes 10.9.9.9 --user u 2>&1)
+if [[ $out == *"-r u@login.ansatt.ntnu.no 10.9.9.9" && ! -e $pdir/draft.conf ]]; then ok "show-command previews a draft profile"; else bad "show-command previews a draft profile" "$out"; fi
+expect_error "profile name is checked" "expects a name" --save-profile "Bad Name" --routes 10.0.0.1
+expect_error "built-in name refused" "built-in profile" --save-profile full --routes 10.0.0.1
+expect_error "profile needs a route" "at least one route" --save-profile empty --routes ""
+expect_error "bad route in profile refused" "not an address" --save-profile lab2 --routes "a b"
+expect_error "missing profile refused" "unknown profile" --profile nosuch
+"$CLI" --profile lab --save >/dev/null 2>&1
+"$CLI" --delete-profile lab >/dev/null 2>&1
+if [[ ! -e $pdir/lab.conf ]] && grep -qx 'PROFILE=full' "$XDG_CONFIG_HOME/tbane/config"; then ok "delete-profile removes it and resets the selection"; else bad "delete-profile removes it and resets the selection" "$(cat "$XDG_CONFIG_HOME/tbane/config")"; fi
+reset_config
 
 # --- password handling (saving disabled) ----------------------------------
 expect_error "save-password refuses" "disabled" --save-password
