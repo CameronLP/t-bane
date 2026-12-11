@@ -8,15 +8,18 @@ profiles, picks the role, prompts for the password, and shows status.
 ```
 ┌─────────────────────────────────┐
 │ T-bane                        ≡ │
-│         (status page)           │
-│ Profile                       + │
+│ [banner: add your username]     │  first run only
+│          (tunnel icon)          │
+│        Not Connected            │
+│   Pick a profile, then connect. │
+│ Profiles                        │
 │ (•) full    all of NTNU + DNS   │
 │ ( ) llm     IDUN LLM API only   │
+│ Your Profiles                 + │
 │ ( ) lab     your own      ✎  🗑 │
-│ sshuttle command              ⧉ │
-│   sudo sshuttle -e … -r …       │
-│ Account: Login [ansatt], user   │
-│   [ Connect ]  [ Disconnect ]   │
+│ ⌄ sshuttle Command            ⧉ │
+├─────────────────────────────────┤
+│          ( Connect )            │  Disconnect / Switch Profile
 └─────────────────────────────────┘
 ```
 
@@ -60,8 +63,9 @@ sed "s|^Exec=.*|Exec=$PWD/gui/tbane-gtk|" \
    deleted as soon as the connection attempt finishes.
 2. The app runs
    `pkexec tbane --profile P --role R --user U --pw-file <file> --daemon`.
-   The **username** comes from the entry in the window (prefilled from the
-   config), so the local and NTNU usernames need not match.
+   The **username** and account type are set in **Preferences** (Ctrl+,),
+   saved with `tbane --save`, so the local and NTNU usernames need not
+   match. Until a username is set, a banner offers to set it up.
    - `pkexec` shows GNOME's native admin dialog (polkit), because sshuttle
      needs root for firewall rules. Under pkexec the CLI runs as root, so it
      reads `SUDO_USER` to relocate to *your* config and find *your*

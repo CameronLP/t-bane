@@ -19,6 +19,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are
   delete buttons, and **+** opens a profile builder (name, destinations
   with common NTNU presets, kept-out networks, NTNU DNS switch, live
   command preview).
+- GUI layout following the GNOME HIG: one pill button in a bottom bar
+  (Connect, Disconnect, plus Switch Profile when another profile is
+  selected), a plain-language status heading, built-in and own profiles
+  in separate groups, the command in an expander row, toasts for copy,
+  save and delete, and account settings in a Preferences dialog (Ctrl+,)
+  with a first-run banner. Shortcuts: Ctrl+N new profile, Ctrl+W close.
 - `--routes LIST` / `--excludes LIST` replace the remembered lists (empty
   clears them), and `--save` stores settings without connecting.
 

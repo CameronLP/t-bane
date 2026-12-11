@@ -29,7 +29,7 @@ one login, on Linux or macOS, without AnyConnect.
 | --- | --- |
 | CLI on Linux | Works. 51 checks in CI. |
 | CLI on macOS | Checks pass in CI. On a real Mac, login has been reached; tunnel and DNS are not confirmed. |
-| GNOME app | Connects and disconnects. Logic tests exist but CI does not run them. |
+| GNOME app | Connects and disconnects. Profile list and builder, Preferences, HIG layout. Logic tests exist but CI does not run them. |
 | Login | NTNU password each time, then sudo or the system prompt. Password saving is disabled. |
 | Install | Manual: clone, symlink, install sshuttle with `uv`. |
 | IPv6 | SSH can use it. The tunnel carries IPv4 only. |

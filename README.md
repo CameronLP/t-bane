@@ -128,7 +128,7 @@ Besides the built-in profiles you can keep any number of your own, each
 with a name, the destinations it sends through NTNU, the ones it keeps out,
 and whether it uses NTNU DNS.
 
-**In the app:** click **+** above the profile list. The profile builder
+**In the app:** click **+** next to *Your Profiles* (or press Ctrl+N). The profile builder
 asks for:
 
 1. **Name** and an optional description (shown in the list).
